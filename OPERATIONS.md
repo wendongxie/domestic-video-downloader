@@ -2,7 +2,7 @@
 
 > 版本：1.0 ｜ 最后更新：2026-11-29
 > 适用账号：Google Drive `bjmadongxi@gmail.com`
-> 仓库：https://github.com/wendongxie/国内主流网站下载神器（Public）
+> 仓库：https://github.com/wendongxie/domestic-video-downloader（Public，项目名「国内主流网站下载神器」）
 
 ---
 
