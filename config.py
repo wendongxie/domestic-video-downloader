@@ -38,5 +38,18 @@ VIDEO_FORMAT = (
     "best[ext=mp4][height<=720]/best"
 )
 
+# 抖音专用：上游 yt-dlp 的抖音提取器缺 x-secsdk-web-signature 签名会报 403，
+# 社区补丁版（PR #17826, viking1304/douyin-fix）修复了此问题，无需 cookie。
+# 安装在独立目录，通过 PYTHONPATH 调用，不影响 YouTube 等站点用的原版。
+DOUYIN_YTDLP_DIR = os.getenv(
+    "DOUYIN_YTDLP_DIR",
+    r"E:\WorkBuddy\2026-11-29-13-53-00\ytdlp-douyin",
+)
+# 抖音音视频一体 mp4，优先 h264 1080p（补丁版实测直接出 1080p）
+DOUYIN_FORMAT = os.getenv(
+    "DOUYIN_FORMAT",
+    "bv*[vcodec^=h264][height>=1080]/bv*[vcodec^=h264]/bv*/best",
+)
+
 # 单链接处理超时（秒）
 TASK_TIMEOUT = 3600

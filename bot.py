@@ -46,8 +46,12 @@ task_queue = queue.Queue()
 
 
 # ---------- 工具函数 ----------
-def sanitize(name):
+def sanitize(name, strip_hashtags=False):
     """清理文件名：去掉 rclone/Windows 处理不了的特殊标点"""
+    # 抖音标题常带一长串 #话题标签，截掉让文件名简洁
+    if strip_hashtags and "#" in name:
+        name = name.split("#", 1)[0].strip()
+    name = name.replace("#", " ")
     # 问号类（rclone 当通配符）、引号类（命令行解析错乱）、中文标点
     for ch in '？?“”"‘’\'`《》「」『』！!。：:；;，,。()（）[]【】{}':
         name = name.replace(ch, " ")
@@ -118,14 +122,44 @@ def run_cmd(cmd, timeout):
     )
 
 
-def get_title(url):
-    """先取标题，用于生成干净的文件名（用 JSON 输出，避免警告行干扰）"""
-    cmd = [
+def is_douyin(url):
+    """判断是否为抖音链接（含短链 v.douyin.com）"""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host == "douyin.com" or host.endswith(".douyin.com")
+
+
+def yt_base_cmd(url):
+    """返回 (命令前缀, 额外环境变量)。抖音走社区补丁版，其余走原版。"""
+    if is_douyin(url):
+        # 补丁版放在独立目录，用 PYTHONPATH 让它优先于已装的原版
+        env = {}
+        if os.path.isdir(config.DOUYIN_YTDLP_DIR):
+            env["PYTHONPATH"] = config.DOUYIN_YTDLP_DIR
+        return [sys.executable, "-m", "yt_dlp", "--no-playlist"], env
+    # YouTube 等站点：原版 + EJS 挑战求解（解决 403）
+    return [
         sys.executable, "-m", "yt_dlp", "--no-playlist", "--js-runtimes", "node",
         "--remote-components", "ejs:github",
-        "--dump-single-json", "--skip-download", url,
-    ]
-    r = run_cmd(cmd, 180)
+    ], {}
+
+
+def run_yt(cmd_parts, url, env_extra, timeout):
+    """执行 yt-dlp 命令，合并额外环境变量。"""
+    env = os.environ.copy()
+    env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "") + " --allow-fs-read=*").strip()
+    env.update(env_extra)
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(
+        cmd_parts + [url],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout, env=env, creationflags=no_window,
+    )
+
+
+def get_title(url):
+    """先取标题，用于生成干净的文件名（用 JSON 输出，避免警告行干扰）"""
+    prefix, env_extra = yt_base_cmd(url)
+    r = run_yt(prefix + ["--dump-single-json", "--skip-download"], url, env_extra, 180)
     try:
         info = json.loads(r.stdout)
         title = info.get("title", "")
@@ -143,22 +177,27 @@ def download_and_upload(url, chat_id, msg_id, status_cb):
     try:
         status_cb("正在读取视频信息…")
         title = get_title(url)
-        clean_title = sanitize(title)
+        clean_title = sanitize(title, strip_hashtags=is_douyin(url))
         log.info("标题: %s -> %s", title, clean_title)
 
-        status_cb("正在下载视频（720p + 中文原声）…")
-        ffmpeg = get_ffmpeg()
-        cmd = [
-            sys.executable, "-m", "yt_dlp", "--no-playlist", "--js-runtimes", "node",
-            "--remote-components", "ejs:github",
-            "-f", config.VIDEO_FORMAT,
-            "--merge-output-format", "mp4",
-        ]
-        if ffmpeg:
-            cmd += ["--ffmpeg-location", ffmpeg]
-        cmd += ["-o", os.path.join(work, clean_title + ".%(ext)s"), url]
+        out_tpl = os.path.join(work, clean_title + ".%(ext)s")
+        douyin = is_douyin(url)
+        if douyin:
+            status_cb("正在下载视频（抖音 1080p）…")
+            prefix, env_extra = yt_base_cmd(url)
+            dl_parts = prefix + ["-f", config.DOUYIN_FORMAT,
+                                 "--merge-output-format", "mp4", "-o", out_tpl]
+            r = run_yt(dl_parts, url, env_extra, config.TASK_TIMEOUT)
+        else:
+            status_cb("正在下载视频（720p + 中文原声）…")
+            ffmpeg = get_ffmpeg()
+            prefix, env_extra = yt_base_cmd(url)
+            dl_parts = prefix + ["-f", config.VIDEO_FORMAT,
+                                 "--merge-output-format", "mp4", "-o", out_tpl]
+            if ffmpeg:
+                dl_parts += ["--ffmpeg-location", ffmpeg]
+            r = run_yt(dl_parts, url, env_extra, config.TASK_TIMEOUT)
 
-        r = run_cmd(cmd, config.TASK_TIMEOUT)
         if r.returncode != 0:
             raise RuntimeError("下载失败: %s" % (r.stderr or r.stdout)[-500:])
 
