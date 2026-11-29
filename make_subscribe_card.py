@@ -46,7 +46,7 @@ d.rounded_rectangle((16, 16, W - 16, H - 16), radius=28, fill=(255, 255, 255), o
 d.rounded_rectangle((16, 16, W - 16, 132), radius=28, fill=NAVY)
 d.rectangle((16, 96, W - 16, 132), fill=NAVY)
 d.text((60, 46), "文东工作室 · 订阅通道", font=f(36, True), fill=(255, 255, 255))
-d.text((62, 94), "国内主流网站下载神器｜持续更新，欢迎关注订阅", font=f(22), fill=(150, 205, 250))
+d.text((62, 94), "国内外主流视频网站下载神器｜持续更新，欢迎关注订阅", font=f(22), fill=(150, 205, 250))
 
 panels = [
     (60, "公众号 · 文东工作室", "扫码关注，更新日志与踩坑复盘先发这里", crop_qr(GZH_QR)),

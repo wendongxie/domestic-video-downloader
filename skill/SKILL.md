@@ -1,6 +1,6 @@
 ---
 name: mainstream-video-downloader
-display_name: 国内主流网站下载神器
+display_name: 国内外主流视频网站下载神器
 description: 把视频链接丢进来，自动下载并合并成高清 MP4。已实测跑通 YouTube、抖音、B站、X(Twitter)、TikTok、Instagram 六大主流平台：YouTube 720p H.264 + 中文原声，抖音 1080p 高清，B站音视频自动合并。内置链接清洗、匿名限流规避、网络中断自动重试、文件名规范化等稳定性优化。平台清单持续更新中——新站点持续适配、平台改版持续跟进，支持的网站数量会不断增加。
 description_zh: 面向个人用户的视频保存工具。给一条分享链接，自动识别平台、选择最优清晰度、下载并合并为本地 MP4。已实测支持六大主流平台，并处理了限流、断线、特殊文件名等常见坑。支持网站数量持续增加。
 description_en: A practical video saver. Drop in a share link and it auto-detects the platform, picks the best quality, downloads and merges into a local MP4. Six major platforms are field-tested, with workarounds for rate limits, dropped connections and tricky filenames. More sites are added continuously.
@@ -9,7 +9,7 @@ author: 文东工作室
 allowed-tools: "Bash,Read,Write"
 ---
 
-# 国内主流网站下载神器
+# 国内外主流视频网站下载神器
 
 > 本 Skill 在支付宝 SkillPay 上的商品名为「主流视频网站下载工具」，两者为同一套能力。
 

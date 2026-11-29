@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-主流视频网站下载工具 - 通用下载脚本
+国内外主流视频网站下载神器 - 通用下载脚本
 
 用法:
     python download_video.py "<视频链接>" [--out 保存目录] [--quality 720|1080|best]
@@ -220,7 +220,7 @@ def download(url, out_dir, quality):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="主流视频网站下载工具")
+    ap = argparse.ArgumentParser(description="国内外主流视频网站下载神器")
     ap.add_argument("url", help="视频分享链接")
     ap.add_argument("--out", default="./downloads", help="保存目录 (默认 ./downloads)")
     ap.add_argument("--quality", default="720", choices=["720", "1080", "best"],

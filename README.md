@@ -1,8 +1,8 @@
-# 国内主流网站下载神器
+# 国内外主流视频网站下载神器
 
 一条链接丢进去，高清 MP4 出来，自动归档 Google Drive，Telegram 和企业微信各回你一条消息。
 
-**六大平台端到端实测跑通**：YouTube、抖音、哔哩哔哩、X / Twitter、TikTok、Instagram。
+**国内外六大平台端到端实测跑通**：YouTube、抖音、哔哩哔哩、X / Twitter、TikTok、Instagram。
 
 > 这套东西最初是给我自己用的。那天 Codex 和 Antigravity 的额度被我一顿猛用清零，正好有视频要下，就顺手搭了这个下载器。现在它开源了，也上架了支付宝 SkillPay。
 
@@ -146,14 +146,14 @@ skill/                 可独立安装的 Skill 包（SKILL.md + 脚本 + 参考
   references/setup.md
   references/supported-sites.md
 docs/
-  公众号文章-主流视频平台网站下载神器.md   项目长文版介绍
+  公众号文章-国内外主流视频网站下载神器.md   项目长文版介绍
   article-cover.png
 assets/                实测截图、平台支持表、订阅二维码
 ```
 
 ## 支持的平台
 
-yt-dlp 生态覆盖 1700+ 站点，本项目端到端实测跑通的是六个：YouTube、抖音、哔哩哔哩、X / Twitter、TikTok、Instagram。DRM 加密的付费流媒体（Netflix、Disney+ 等）不支持。
+yt-dlp 生态覆盖 1700+ 站点，本项目端到端实测跑通的是六个：YouTube、抖音、哔哩哔哩、X / Twitter、TikTok、Instagram——国内国外都有。DRM 加密的付费流媒体（Netflix、Disney+ 等）不支持。
 
 没跑通的站不写进支持列表——比如爱奇艺，接口能拿到 tvid 和 vid，但所有清晰度都标着 `drmType=1`（加密），就只能老实写「暂不支持」。
 
@@ -191,7 +191,7 @@ yt-dlp 生态覆盖 1700+ 站点，本项目端到端实测跑通的是六个：
 
 ## 完整长文版
 
-项目的完整技术长文（首发于公众号「文东工作室」）在 [docs/公众号文章-主流视频平台网站下载神器.md](docs/公众号文章-主流视频平台网站下载神器.md)，配图与数据更完整。
+项目的完整技术长文（首发于公众号「文东工作室」）在 [docs/公众号文章-国内外主流视频网站下载神器.md](docs/公众号文章-国内外主流视频网站下载神器.md)，配图与数据更完整。
 
 ## 免责声明
 
