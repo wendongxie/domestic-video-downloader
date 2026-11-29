@@ -15,3 +15,7 @@ offset.txt
 # 本地启动器（含本机绝对路径）
 *.vbs
 install_autostart.bat
+
+# 一次性诊断/补跑脚本（含本机绝对路径或硬编码 URL）
+launch_detached.py
+retry_*.py

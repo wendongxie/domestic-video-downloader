@@ -6,6 +6,7 @@ Telegram 收链接 -> yt-dlp 下载 -> rclone 上传 Google Drive -> Telegram + 
 import os
 import re
 import sys
+import html
 import time
 import json
 import glob
@@ -46,6 +47,32 @@ task_queue = queue.Queue()
 
 
 # ---------- 工具函数 ----------
+def clean_url(url):
+    """清洗分享链接：去掉社交平台的追踪参数，降低触发登录墙/限流的概率。
+
+    IG 实测：带 ?cnvx= / ?hvrq= 的分享链接会被跳转到登录页并触发匿名限流，
+    去掉 query 用干净链接即可正常匿名访问。此清洗对 YouTube/抖音等无害：
+    - 只针对已知平台剥离整段 query；
+    - 其他平台原样返回（避免误伤时间戳、播放列表等有效参数）。
+    """
+    try:
+        p = urllib.parse.urlparse(url)
+        host = (p.hostname or "").lower()
+        # 这些平台的分享链接 query 全是追踪参数，路径本身已能唯一定位视频
+        strip_hosts = ("instagram.com", "twitter.com", "x.com", "tiktok.com")
+        if any(host == h or host.endswith("." + h) for h in strip_hosts):
+            if p.query or p.fragment:
+                return urllib.parse.urlunparse(p._replace(query="", fragment=""))
+    except Exception:
+        pass
+    return url
+
+
+def is_instagram(url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host == "instagram.com" or host.endswith(".instagram.com")
+
+
 def sanitize(name, strip_hashtags=False):
     """清理文件名：去掉 rclone/Windows 处理不了的特殊标点"""
     # 抖音标题常带一长串 #话题标签，截掉让文件名简洁
@@ -58,6 +85,24 @@ def sanitize(name, strip_hashtags=False):
     name = re.sub(r'[<>:"/\\|*\x00-\x1f]', "", name)
     name = re.sub(r"\s+", " ", name).strip(" .")
     return name[:120] or "video"
+
+
+def friendly_error(e):
+    """把技术报错翻译成人话，让用户一眼看懂失败原因。详细堆栈仍写日志。"""
+    msg = str(e)
+    low = msg.lower()
+    if "rate-limit" in low or "login page" in low or "authentication is required" in low or "cookies" in low:
+        return "该平台触发了登录限制，匿名访问被拒，暂时下不了（需要登录 Cookie）"
+    if "can't find any video" in low or "unsupported url" in low or "no video formats" in low:
+        return "这个链接或平台暂不支持下载"
+    if "drm" in low or "widevine" in low:
+        return "该视频有 DRM 加密保护，无法下载"
+    if ("connectionreset" in low or "10054" in low or "connection aborted" in low
+            or "giving up after" in low or "timed out" in low or "socket" in low):
+        return "网络中断导致下载失败，稍后重新发一次链接即可"
+    if "上传失败" in msg or "校验失败" in msg or "directory not found" in low:
+        return "上传到网盘时出错，稍后重新发一次链接即可"
+    return "处理失败：" + html.escape(msg[:120])
 
 
 def tg_send(chat_id, text, reply_to=None):
@@ -137,9 +182,13 @@ def yt_base_cmd(url):
             env["PYTHONPATH"] = config.DOUYIN_YTDLP_DIR
         return [sys.executable, "-m", "yt_dlp", "--no-playlist"], env
     # YouTube 等站点：原版 + EJS 挑战求解（解决 403）
+    # 网络健壮性：偶发 10054 连接重置时退避重试，降低分片并发避免被远端掐断
     return [
         sys.executable, "-m", "yt_dlp", "--no-playlist", "--js-runtimes", "node",
         "--remote-components", "ejs:github",
+        "--retries", "15", "--fragment-retries", "15",
+        "--retry-sleep", "2", "--concurrent-fragments", "2",
+        "--socket-timeout", "30",
     ], {}
 
 
@@ -157,7 +206,7 @@ def run_yt(cmd_parts, url, env_extra, timeout):
 
 
 def get_title(url):
-    """先取标题，用于生成干净的文件名（用 JSON 输出，避免警告行干扰）"""
+    """兜底：单独取标题（兼容 write-info-json 没产出 metadata 的站点）。"""
     prefix, env_extra = yt_base_cmd(url)
     r = run_yt(prefix + ["--dump-single-json", "--skip-download"], url, env_extra, 180)
     try:
@@ -170,33 +219,45 @@ def get_title(url):
     return title
 
 
+def read_info_title(work, stem):
+    """从 --write-info-json 产出的 .info.json 读取标题。"""
+    candidates = glob.glob(os.path.join(work, stem + "*.info.json"))
+    for f in candidates:
+        try:
+            with open(f, "r", encoding="utf-8") as fh:
+                info = json.load(fh)
+            if info.get("title"):
+                return info["title"]
+        except Exception:
+            continue
+    return ""
+
+
 def download_and_upload(url, chat_id, msg_id, status_cb):
-    """完整流程：下载 -> 去问号 -> 上传 -> 返回 (文件名, 大小)"""
+    """完整流程：单次请求下载 -> 读元数据改名 -> 上传 -> 返回 (文件名, 大小)"""
+    url = clean_url(url)
+    douyin = is_douyin(url)
     work = os.path.join(config.DOWNLOAD_DIR, "task_%d" % int(time.time() * 1000))
     os.makedirs(work, exist_ok=True)
     try:
-        status_cb("正在读取视频信息…")
-        title = get_title(url)
-        clean_title = sanitize(title, strip_hashtags=is_douyin(url))
-        log.info("标题: %s -> %s", title, clean_title)
-
-        out_tpl = os.path.join(work, clean_title + ".%(ext)s")
-        douyin = is_douyin(url)
+        # 用固定临时名下载，--write-info-json 顺带产出元数据：
+        # 把原先「取标题(请求1) + 下载(请求2)」合并为单次 yt-dlp 请求，
+        # 显著降低 IG 等站点匿名滑动限流的触发概率。
+        stem = "video"
+        out_tpl = os.path.join(work, stem + ".%(ext)s")
+        status_cb("正在下载视频…")
+        prefix, env_extra = yt_base_cmd(url)
+        dl_parts = prefix + ["--write-info-json", "-o", out_tpl]
         if douyin:
+            dl_parts += ["-f", config.DOUYIN_FORMAT, "--merge-output-format", "mp4"]
             status_cb("正在下载视频（抖音 1080p）…")
-            prefix, env_extra = yt_base_cmd(url)
-            dl_parts = prefix + ["-f", config.DOUYIN_FORMAT,
-                                 "--merge-output-format", "mp4", "-o", out_tpl]
-            r = run_yt(dl_parts, url, env_extra, config.TASK_TIMEOUT)
         else:
-            status_cb("正在下载视频（720p + 中文原声）…")
+            dl_parts += ["-f", config.VIDEO_FORMAT, "--merge-output-format", "mp4"]
             ffmpeg = get_ffmpeg()
-            prefix, env_extra = yt_base_cmd(url)
-            dl_parts = prefix + ["-f", config.VIDEO_FORMAT,
-                                 "--merge-output-format", "mp4", "-o", out_tpl]
             if ffmpeg:
                 dl_parts += ["--ffmpeg-location", ffmpeg]
-            r = run_yt(dl_parts, url, env_extra, config.TASK_TIMEOUT)
+            status_cb("正在下载视频（720p + 中文原声）…")
+        r = run_yt(dl_parts, url, env_extra, config.TASK_TIMEOUT)
 
         if r.returncode != 0:
             raise RuntimeError("下载失败: %s" % (r.stderr or r.stdout)[-500:])
@@ -206,6 +267,22 @@ def download_and_upload(url, chat_id, msg_id, status_cb):
         if not files:
             raise RuntimeError("未找到合并后的 MP4 文件")
         local_file = files[0]
+
+        # 从元数据拿标题，回退到单独取标题
+        title = read_info_title(work, stem)
+        if not title:
+            log.warning("info.json 未产出标题，回退到 get_title（会多一次请求）")
+            status_cb("正在读取视频信息…")
+            title = get_title(url)
+        clean_title = sanitize(title, strip_hashtags=douyin)
+        log.info("标题: %s -> %s", title, clean_title)
+
+        # 重命名为干净标题后再上传
+        final_name = clean_title + ".mp4"
+        final_path = os.path.join(work, final_name)
+        if os.path.abspath(local_file) != os.path.abspath(final_path):
+            os.replace(local_file, final_path)
+        local_file = final_path
         size_mb = os.path.getsize(local_file) / 1024 / 1024
         log.info("下载完成: %s (%.1f MB)", os.path.basename(local_file), size_mb)
 
@@ -250,7 +327,7 @@ def process_task(url, chat_id, msg_id):
         log.info("任务成功: %s", filename)
     except Exception as e:
         log.error("任务失败: %s\n%s", e, traceback.format_exc())
-        tg_send(chat_id, "❌ 处理失败：%s" % str(e)[:400], msg_id)
+        tg_send(chat_id, "❌ " + friendly_error(e), msg_id)
 
 
 def worker():
@@ -309,6 +386,10 @@ def handle_message(msg):
 
     for url in urls:
         url = url.rstrip(".,;)）】")
+        cleaned = clean_url(url)
+        if cleaned != url:
+            log.info("URL 清洗: %s -> %s", url, cleaned)
+        url = cleaned
         log.info("收到任务: %s (chat %s)", url, chat_id)
         task_queue.put((url, chat_id, msg_id))
 
