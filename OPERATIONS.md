@@ -2,7 +2,7 @@
 
 > 版本：1.0 ｜ 最后更新：2026-11-29
 > 适用账号：Google Drive `bjmadongxi@gmail.com`
-> 仓库：https://github.com/wendongxie/video-download-bot（Private）
+> 仓库：https://github.com/wendongxie/国内主流网站下载神器（Public）
 
 ---
 
@@ -129,7 +129,7 @@ rclone ls "gdrive:视频下载"
 ## 七、安全须知
 
 1. **`.env` 绝不外传**——里面有 bot token 和群机器人地址，泄露后别人可以冒充你的 bot 发消息
-2. 仓库已设为 **Private**，但即便如此代码里也不应出现明文凭据
+2. 仓库已设为 **Public**，代码里同样不会出现任何明文凭据；公开的是代码与文档，`.env` 永远只留在本机
 3. 如果凭据意外泄露：
    - Telegram：找 @BotFather 用 `/revoke` 重置 token
    - 企业微信：在群设置里删除并重建机器人，获得新 webhook
