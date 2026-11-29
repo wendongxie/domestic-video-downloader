@@ -47,8 +47,10 @@ task_queue = queue.Queue()
 
 # ---------- 工具函数 ----------
 def sanitize(name):
-    """去掉文件名里的问号(中英文)和 Windows 非法字符"""
-    name = name.replace("？", "").replace("?", "").replace("！", "!").replace("。", "")
+    """清理文件名：去掉 rclone/Windows 处理不了的特殊标点"""
+    # 问号类（rclone 当通配符）、引号类（命令行解析错乱）、中文标点
+    for ch in '？?“”"‘’\'`《》「」『』！!。：:；;，,。()（）[]【】{}':
+        name = name.replace(ch, " ")
     name = re.sub(r'[<>:"/\\|*\x00-\x1f]', "", name)
     name = re.sub(r"\s+", " ", name).strip(" .")
     return name[:120] or "video"
@@ -97,6 +99,10 @@ def get_ffmpeg():
 
 
 def run_cmd(cmd, timeout):
+    # node 22+ 默认限制文件系统读取，yt-dlp 的 EJS 挑战脚本需要放开，
+    # 否则 YouTube 会返回 403。给子进程注入 NODE_OPTIONS。
+    env = os.environ.copy()
+    env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "") + " --allow-fs-read=*").strip()
     return subprocess.run(
         cmd,
         capture_output=True,
@@ -104,6 +110,7 @@ def run_cmd(cmd, timeout):
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        env=env,
     )
 
 
@@ -111,6 +118,7 @@ def get_title(url):
     """先取标题，用于生成干净的文件名（用 JSON 输出，避免警告行干扰）"""
     cmd = [
         sys.executable, "-m", "yt_dlp", "--no-playlist", "--js-runtimes", "node",
+        "--remote-components", "ejs:github",
         "--dump-single-json", "--skip-download", url,
     ]
     r = run_cmd(cmd, 180)
@@ -138,6 +146,7 @@ def download_and_upload(url, chat_id, msg_id, status_cb):
         ffmpeg = get_ffmpeg()
         cmd = [
             sys.executable, "-m", "yt_dlp", "--no-playlist", "--js-runtimes", "node",
+            "--remote-components", "ejs:github",
             "-f", config.VIDEO_FORMAT,
             "--merge-output-format", "mp4",
         ]
