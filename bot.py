@@ -103,6 +103,9 @@ def run_cmd(cmd, timeout):
     # 否则 YouTube 会返回 403。给子进程注入 NODE_OPTIONS。
     env = os.environ.copy()
     env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "") + " --allow-fs-read=*").strip()
+    # 隐藏子进程控制台窗口：bot 用 pythonw 静默运行，若不加这个标志，
+    # 调用 rclone / yt-dlp 时 Windows 会弹出黑色的控制台窗口。
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     return subprocess.run(
         cmd,
         capture_output=True,
@@ -111,6 +114,7 @@ def run_cmd(cmd, timeout):
         errors="replace",
         timeout=timeout,
         env=env,
+        creationflags=no_window,
     )
 
 
