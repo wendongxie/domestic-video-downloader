@@ -19,3 +19,6 @@ install_autostart.bat
 # 一次性诊断/补跑脚本（含本机绝对路径或硬编码 URL）
 launch_detached.py
 retry_*.py
+
+# 本地代码备份（不入库）
+bot.py.bak-*

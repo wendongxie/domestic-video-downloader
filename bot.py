@@ -111,6 +111,7 @@ def friendly_error(e):
 
 
 def tg_send(chat_id, text, reply_to=None):
+    """发送一条消息，成功返回 message_id（供后续编辑），失败返回 None。"""
     payload = {
         "chat_id": chat_id,
         "text": text,
@@ -121,10 +122,38 @@ def tg_send(chat_id, text, reply_to=None):
         payload["reply_to_message_id"] = reply_to
     try:
         r = requests.post(TG_API + "sendMessage", json=payload, timeout=20)
-        if r.status_code != 200 or not r.json().get("ok"):
+        data = r.json() if r.status_code == 200 else {}
+        if not data.get("ok"):
             log.warning("Telegram 发送失败: %s %s", r.status_code, r.text[:200])
+            return None
+        return (data.get("result") or {}).get("message_id")
     except Exception as e:
         log.warning("Telegram 发送异常: %s", e)
+        return None
+
+
+def tg_edit(chat_id, message_id, text):
+    """编辑已发出的消息（用于进度更新，避免刷屏）。成功返回 True。"""
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    try:
+        r = requests.post(TG_API + "editMessageText", json=payload, timeout=20)
+        data = r.json() if r.status_code == 200 else {}
+        if data.get("ok"):
+            return True
+        desc = str(data.get("description", ""))
+        if "not modified" in desc.lower():
+            # 内容没变化（百分比相同），视为已更新，不要再发新消息
+            return True
+        log.warning("Telegram 编辑失败: %s %s", r.status_code, r.text[:200])
+    except Exception as e:
+        log.warning("Telegram 编辑异常: %s", e)
+    return False
 
 
 def wecom_send(text):
@@ -210,6 +239,122 @@ def run_yt(cmd_parts, url, env_extra, timeout):
     )
 
 
+def parse_progress(kind, line):
+    """从 yt-dlp / rclone 的输出行里解析百分比，解析不到返回 None。"""
+    if not line:
+        return None
+    if kind == "ytdlp":
+        m = re.search(r"\[download\][^%]{0,40}?(\d{1,3}(?:\.\d+)?)%\s+of", line)
+        if not m:
+            m = re.search(r"\[download\]\s+(\d{1,3}(?:\.\d+)?)%", line)
+        return float(m.group(1)) if m else None
+    if kind == "rclone":
+        # rclone --progress 在管道(非TTY)下混着输出两类 Transferred 行：
+        #   A 字节进度: "Transferred:  \t  45 MiB / 211 MiB, 21%, 2 MiB/s, ETA 1m"
+        #   B 文件计数: "Transferred:  0 / 1, 0%"  (传完整个文件前一直是 0%)
+        # 必须只认 A（带 B/KiB/MiB/GiB/TiB 字节单位），否则 B 的 0% 会把
+        # 真实进度反复覆盖回 0%，表现为上传进度一直停在 0%。
+        byte_pct = re.findall(
+            r"Transferred:\s+[\d.]+\s*(?:KiB|MiB|GiB|TiB|B)\s*/\s*"
+            r"[\d.]+\s*(?:KiB|MiB|GiB|TiB|B)[^\r\n]*?,\s*(\d{1,3}(?:\.\d+)?)%",
+            line,
+        )
+        if byte_pct:
+            # 一个输出块可能粘了多条，取最后一条（最新）
+            return float(byte_pct[-1])
+        # 兜底极简格式 "Transferred: 45% / 100%"
+        m = re.search(r"Transferred:\s*(\d{1,3})%\s*/", line)
+        return float(m.group(1)) if m else None
+    return None
+
+
+def _progress_reader(stream, sink, state, kind):
+    """后台流式读取子进程输出；kind 非空时把最新百分比写入 state。"""
+    buf = ""
+    try:
+        # 关键：不能用 read(4096)——进度文本很短，凑不满 4096 字节会一直
+        # 阻塞到进程结束，导致 wait 循环没机会推送。用 read(1) 逐字符读，
+        # 进度文本总量很小（十几分钟也就几 KB），性能可接受。
+        while True:
+            ch = stream.read(1)
+            if not ch:
+                break
+            sink.append(ch)
+            if kind:
+                if ch in "\r\n":
+                    if buf.strip():
+                        pct = parse_progress(kind, buf)
+                        if pct is not None:
+                            state["pct"] = pct
+                    buf = ""
+                else:
+                    buf += ch
+                    if len(buf) > 512:
+                        buf = buf[-256:]
+        if kind and buf.strip():
+            pct = parse_progress(kind, buf)
+            if pct is not None:
+                state["pct"] = pct
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def run_stream(cmd, timeout, env, kind, status_cb, label):
+    """流式执行子进程，实时解析进度并节流推送，返回 CompletedProcess。
+
+    语义与 subprocess.run(capture_output=True, timeout=) 一致：
+    完整收集 stdout/stderr、返回 returncode、超时抛 TimeoutExpired。
+    进度推送做节流：距上次 >=3 秒更新一条（进度走编辑消息，不必怕刷屏）。
+    """
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace",
+        env=env, creationflags=no_window,
+    )
+    out_chunks, err_chunks = [], []
+    state = {"pct": None, "last_t": 0.0, "last_pct": -1.0}
+    # yt-dlp 把进度写到 stdout，rclone 写到 stderr；两个流都解析，互不干扰
+    # （解析函数各自匹配自己的特征串，不匹配就返回 None）。
+    threads = [
+        threading.Thread(target=_progress_reader,
+                         args=(proc.stdout, out_chunks, state, kind), daemon=True),
+        threading.Thread(target=_progress_reader,
+                         args=(proc.stderr, err_chunks, state, kind), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    start = time.monotonic()
+    while True:
+        try:
+            # 每 1 秒检查一次进度，配合 >=3 秒节流，实际约 3 秒更新一条
+            rc = proc.wait(timeout=1)
+            break
+        except subprocess.TimeoutExpired:
+            if time.monotonic() - start >= timeout:
+                proc.kill()
+                proc.wait()
+                for t in threads:
+                    t.join(timeout=2)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            pct = state["pct"]
+            if pct is not None:
+                now = time.monotonic()
+                dt = now - state["last_t"]
+                if dt >= 3:
+                    state["last_t"], state["last_pct"] = now, pct
+                    try:
+                        status_cb("%s %.0f%%" % (label, pct))
+                    except Exception as exc:
+                        log.warning("进度推送失败: %s", exc)
+    for t in threads:
+        t.join(timeout=5)
+    return subprocess.CompletedProcess(cmd, rc, "".join(out_chunks), "".join(err_chunks))
+
+
 def get_title(url):
     """兜底：单独取标题（兼容 write-info-json 没产出 metadata 的站点）。"""
     prefix, env_extra = yt_base_cmd(url)
@@ -252,7 +397,7 @@ def download_and_upload(url, chat_id, msg_id, status_cb):
         out_tpl = os.path.join(work, stem + ".%(ext)s")
         status_cb("正在下载视频…")
         prefix, env_extra = yt_base_cmd(url)
-        dl_parts = prefix + ["--write-info-json", "-o", out_tpl]
+        dl_parts = prefix + ["--write-info-json", "-o", out_tpl, "--progress"]
         if douyin:
             dl_parts += ["-f", config.DOUYIN_FORMAT, "--merge-output-format", "mp4"]
             status_cb("正在下载视频（抖音 1080p）…")
@@ -262,7 +407,12 @@ def download_and_upload(url, chat_id, msg_id, status_cb):
             if ffmpeg:
                 dl_parts += ["--ffmpeg-location", ffmpeg]
             status_cb("正在下载视频（720p + 中文原声）…")
-        r = run_yt(dl_parts, url, env_extra, config.TASK_TIMEOUT)
+        # 下载阶段流式执行，实时解析 yt-dlp 进度并节流推送到 Telegram
+        dl_env = os.environ.copy()
+        dl_env["NODE_OPTIONS"] = (dl_env.get("NODE_OPTIONS", "") + " --allow-fs-read=*").strip()
+        dl_env.update(env_extra)
+        r = run_stream(dl_parts + [url], config.TASK_TIMEOUT, dl_env,
+                       "ytdlp", status_cb, "下载进度")
 
         if r.returncode != 0:
             raise RuntimeError("下载失败: %s" % (r.stderr or r.stdout)[-500:])
@@ -298,12 +448,13 @@ def download_and_upload(url, chat_id, msg_id, status_cb):
         local_bytes = os.path.getsize(local_file)
         upload_budget = local_bytes + max(8 * 1024 * 1024, local_bytes // 10)
         try:
-            up = run_cmd(
+            up = run_stream(
                 [config.RCLONE_EXE, "copyto", local_file, remote,
                  "--retries", "1", "--low-level-retries", "1",
                  "--contimeout", "15s", "--timeout", "60s",
-                 "--max-transfer", f"{upload_budget}B", "--cutoff-mode", "HARD"],
-                upload_timeout,
+                 "--max-transfer", f"{upload_budget}B", "--cutoff-mode", "HARD",
+                 "--progress"],
+                upload_timeout, os.environ.copy(), "rclone", status_cb, "上传进度",
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("上传已终止：超过 15 分钟，后续任务将继续处理") from exc
@@ -346,8 +497,22 @@ def drive_rate_limited(error):
 
 
 def process_task(url, chat_id, msg_id):
+    # 进度消息：每个阶段只发一条，后续用 editMessageText 更新同一条，避免刷屏
+    progress_msg = {}
+
     def status(text):
         log.info("[chat %s] %s", chat_id, text)
+        m = re.match(r"^(下载进度|上传进度)\s", text)
+        if m:
+            stage = m.group(1)
+            mid = progress_msg.get(stage)
+            if mid and tg_edit(chat_id, mid, text):
+                return
+            # 首次或编辑失败：发一条新的并记住它的 message_id
+            new_mid = tg_send(chat_id, text, msg_id)
+            if new_mid is not None:
+                progress_msg[stage] = new_mid
+            return
         tg_send(chat_id, text, msg_id)
 
     tg_send(chat_id, "✅ 收到，开始处理…", msg_id)
