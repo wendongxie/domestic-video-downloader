@@ -28,6 +28,8 @@ import argparse
 import subprocess
 import urllib.parse
 
+from video_naming import video_name
+
 # ---------------- 配置 ----------------
 # yt-dlp 命令前缀, 可用环境变量覆盖为 python 解释器路径
 PY = os.environ.get("PYTHON_BIN", sys.executable)
@@ -77,6 +79,7 @@ def sanitize(name, strip_hashtags=False):
     if strip_hashtags and "#" in name:
         name = name.split("#", 1)[0].strip()
     name = name.replace("#", " ")
+    name = re.sub(r"[\u203c\u2047-\u2049\u2753-\u2755\u2757][\ufe0e\ufe0f]?", " ", name)
     for ch in '？?“”"‘’\'`《》「」『』！!。：:；;，,()（）[]【】{}':
         name = name.replace(ch, " ")
     name = re.sub(r'[<>:"/\\|*\x00-\x1f]', "", name)
@@ -155,16 +158,17 @@ def run_yt(cmd_parts, url, env_extra):
     )
 
 
-def read_info_title(work, stem):
-    for f in glob.glob(os.path.join(work, stem + "*.info.json")):
+def read_video_info(work, stem):
+    """Read metadata saved by the download."""
+    for path in glob.glob(os.path.join(work, stem + "*.info.json")):
         try:
-            with open(f, "r", encoding="utf-8") as fh:
-                info = json.load(fh)
-            if info.get("title"):
-                return info["title"]
-        except Exception:
+            with open(path, encoding="utf-8") as handle:
+                info = json.load(handle)
+            if isinstance(info, dict) and info:
+                return info
+        except (OSError, ValueError):
             continue
-    return ""
+    return {}
 
 
 def get_title(url):
@@ -208,8 +212,8 @@ def download(url, out_dir, quality):
             raise RuntimeError("未找到合并后的 MP4 文件")
         local_file = files[0]
 
-        title = read_info_title(work, stem) or get_title(url)
-        clean_title = sanitize(title, strip_hashtags=douyin)
+        info = read_video_info(work, stem) or {"title": get_title(url)}
+        clean_title = video_name(info, url, sanitize, strip_hashtags=douyin)
         final = os.path.join(out_dir, clean_title + ".mp4")
         shutil.move(local_file, final)
         size_mb = os.path.getsize(final) / 1024 / 1024

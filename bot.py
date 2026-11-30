@@ -19,6 +19,8 @@ import subprocess
 import traceback
 import urllib.parse
 
+from skill.scripts.video_naming import video_name
+
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -79,6 +81,7 @@ def sanitize(name, strip_hashtags=False):
     if strip_hashtags and "#" in name:
         name = name.split("#", 1)[0].strip()
     name = name.replace("#", " ")
+    name = re.sub(r"[\u203c\u2047-\u2049\u2753-\u2755\u2757][\ufe0e\ufe0f]?", " ", name)
     # 问号类（rclone 当通配符）、引号类（命令行解析错乱）、中文标点
     for ch in '？?“”"‘’\'`《》「」『』！!。：:；;，,。()（）[]【】{}':
         name = name.replace(ch, " ")
@@ -91,6 +94,8 @@ def friendly_error(e):
     """把技术报错翻译成人话，让用户一眼看懂失败原因。详细堆栈仍写日志。"""
     msg = str(e)
     low = msg.lower()
+    if msg.startswith("上传已终止："):
+        return html.escape(msg)
     if "rate-limit" in low or "login page" in low or "authentication is required" in low or "cookies" in low:
         return "该平台触发了登录限制，匿名访问被拒，暂时下不了（需要登录 Cookie）"
     if "can't find any video" in low or "unsupported url" in low or "no video formats" in low:
@@ -219,18 +224,17 @@ def get_title(url):
     return title
 
 
-def read_info_title(work, stem):
-    """从 --write-info-json 产出的 .info.json 读取标题。"""
-    candidates = glob.glob(os.path.join(work, stem + "*.info.json"))
-    for f in candidates:
+def read_video_info(work, stem):
+    """Read metadata saved by the download."""
+    for path in glob.glob(os.path.join(work, stem + "*.info.json")):
         try:
-            with open(f, "r", encoding="utf-8") as fh:
-                info = json.load(fh)
-            if info.get("title"):
-                return info["title"]
-        except Exception:
+            with open(path, encoding="utf-8") as handle:
+                info = json.load(handle)
+            if isinstance(info, dict) and info:
+                return info
+        except (OSError, ValueError):
             continue
-    return ""
+    return {}
 
 
 def download_and_upload(url, chat_id, msg_id, status_cb):
@@ -239,6 +243,7 @@ def download_and_upload(url, chat_id, msg_id, status_cb):
     douyin = is_douyin(url)
     work = os.path.join(config.DOWNLOAD_DIR, "task_%d" % int(time.time() * 1000))
     os.makedirs(work, exist_ok=True)
+    keep_download = False
     try:
         # 用固定临时名下载，--write-info-json 顺带产出元数据：
         # 把原先「取标题(请求1) + 下载(请求2)」合并为单次 yt-dlp 请求，
@@ -268,14 +273,15 @@ def download_and_upload(url, chat_id, msg_id, status_cb):
             raise RuntimeError("未找到合并后的 MP4 文件")
         local_file = files[0]
 
-        # 从元数据拿标题，回退到单独取标题
-        title = read_info_title(work, stem)
-        if not title:
-            log.warning("info.json 未产出标题，回退到 get_title（会多一次请求）")
+        info = read_video_info(work, stem)
+        if not info:
             status_cb("正在读取视频信息…")
-            title = get_title(url)
-        clean_title = sanitize(title, strip_hashtags=douyin)
-        log.info("标题: %s -> %s", title, clean_title)
+            try:
+                info = {"title": get_title(url)}
+            except RuntimeError:
+                log.warning("无法获取标题，使用来源和链接标识命名")
+        clean_title = video_name(info, url, sanitize, strip_hashtags=douyin)
+        log.info("标题: %s -> %s", info.get("title", ""), clean_title)
 
         # 重命名为干净标题后再上传
         final_name = clean_title + ".mp4"
@@ -288,15 +294,39 @@ def download_and_upload(url, chat_id, msg_id, status_cb):
 
         status_cb("正在上传到 Google Drive…")
         remote = "gdrive:%s/%s" % (config.GDRIVE_FOLDER, os.path.basename(local_file))
-        up = run_cmd(
-            [config.RCLONE_EXE, "copyto", local_file, remote],
-            config.TASK_TIMEOUT,
-        )
+        upload_timeout = 15 * 60
+        local_bytes = os.path.getsize(local_file)
+        upload_budget = local_bytes + max(8 * 1024 * 1024, local_bytes // 10)
+        try:
+            up = run_cmd(
+                [config.RCLONE_EXE, "copyto", local_file, remote,
+                 "--retries", "1", "--low-level-retries", "1",
+                 "--contimeout", "15s", "--timeout", "60s",
+                 "--max-transfer", f"{upload_budget}B", "--cutoff-mode", "HARD"],
+                upload_timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("上传已终止：超过 15 分钟，后续任务将继续处理") from exc
+        if up.returncode == 8:
+            raise RuntimeError("上传已终止：达到本任务的传输流量上限")
         if up.returncode != 0:
-            raise RuntimeError("上传失败: %s" % (up.stderr or up.stdout)[-500:])
+            error = "\n".join((up.stderr or "", up.stdout or ""))
+            log.warning("rclone 上传失败，退出码 %s：%s", up.returncode, error.strip()[-500:])
+            if drive_rate_limited(error):
+                keep_download = True
+                log.info("Google Drive 限流，保留本地文件：%s", local_file)
+                raise RuntimeError("上传已终止：Google Drive API 限流，已保留本地视频，未自动重传")
+            raise RuntimeError("上传已终止：Google Drive 上传失败，未自动重传")
 
         # 校验云端文件大小
-        chk = run_cmd([config.RCLONE_EXE, "ls", remote], 120)
+        chk = run_cmd(
+            [config.RCLONE_EXE, "ls", remote,
+             "--retries", "1", "--low-level-retries", "1"], 120,
+        )
+        if chk.returncode != 0 and drive_rate_limited(chk.stderr or ""):
+            keep_download = True
+            log.info("Google Drive 校验限流，保留本地文件：%s", local_file)
+            raise RuntimeError("上传已终止：Google Drive API 限流，暂未核验云端文件，已保留本地视频")
         if chk.returncode != 0 or not chk.stdout.strip():
             raise RuntimeError("上传后校验失败: 云端未找到文件")
         remote_size = int(chk.stdout.split()[0])
@@ -305,7 +335,14 @@ def download_and_upload(url, chat_id, msg_id, status_cb):
 
         return os.path.basename(local_file), size_mb
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        if not keep_download:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def drive_rate_limited(error):
+    return bool(re.search(
+        r"rate_?limit_?exceeded|too many requests|\b429\b", error, re.IGNORECASE
+    ))
 
 
 def process_task(url, chat_id, msg_id):
@@ -330,9 +367,60 @@ def process_task(url, chat_id, msg_id):
         tg_send(chat_id, "❌ " + friendly_error(e), msg_id)
 
 
+def clean_expired_downloads(backup_dir):
+    cutoff = time.time() - 24 * 60 * 60
+    if not os.path.isdir(config.DOWNLOAD_DIR):
+        return
+    for task in os.scandir(config.DOWNLOAD_DIR):
+        if not re.fullmatch(r"task_\d+", task.name):
+            continue
+        try:
+            if (not task.is_dir(follow_symlinks=False) or
+                    getattr(task.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400):
+                continue
+            with os.scandir(task.path) as entries:
+                items = list(entries)
+            if (task.stat().st_mtime > cutoff or any(
+                not item.is_file(follow_symlinks=False) or
+                getattr(item.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400 or
+                item.stat(follow_symlinks=False).st_mtime > cutoff for item in items
+            )):
+                continue
+            for item in items:
+                os.unlink(item.path)
+            os.rmdir(task.path)
+            log.info("已清理超过 24 小时的下载目录：%s", task.name)
+        except OSError as exc:
+            log.warning("下载清理失败：%s", exc)
+
+    if not backup_dir or not os.path.isdir(backup_dir):
+        return
+    for item in os.scandir(backup_dir):
+        try:
+            if (item.name.lower().endswith(".mp4") and
+                    item.is_file(follow_symlinks=False) and
+                    not (getattr(item.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400) and
+                    item.stat(follow_symlinks=False).st_mtime <= cutoff):
+                os.unlink(item.path)
+                log.info("已清理超过 24 小时的视频副本：%s", item.name)
+        except OSError as exc:
+            log.warning("视频副本清理失败：%s", exc)
+
+
 def worker():
+    backup_dir = os.environ.get("VIDEO_BOT_BACKUP_CLEANUP_DIR")
+    next_cleanup = 0
     while True:
-        url, chat_id, msg_id = task_queue.get()
+        if time.monotonic() >= next_cleanup:
+            try:
+                clean_expired_downloads(backup_dir)
+            except OSError as exc:
+                log.warning("定时清理失败：%s", exc)
+            next_cleanup = time.monotonic() + 15 * 60
+        try:
+            url, chat_id, msg_id = task_queue.get(timeout=max(0, next_cleanup - time.monotonic()))
+        except queue.Empty:
+            continue
         try:
             process_task(url, chat_id, msg_id)
         except Exception as e:
