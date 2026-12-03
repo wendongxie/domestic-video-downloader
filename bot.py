@@ -80,7 +80,7 @@ def sanitize(name, strip_hashtags=False):
     # 抖音标题常带一长串 #话题标签，截掉让文件名简洁
     if strip_hashtags and "#" in name:
         name = name.split("#", 1)[0].strip()
-    name = name.replace("#", " ")
+    name = name.replace("#", " ").replace("\uFF5C", " ")
     name = re.sub(r"[\u203c\u2047-\u2049\u2753-\u2755\u2757][\ufe0e\ufe0f]?", " ", name)
     # 问号类（rclone 当通配符）、引号类（命令行解析错乱）、中文标点
     for ch in '？?“”"‘’\'`《》「」『』！!。：:；;，,。()（）[]【】{}':

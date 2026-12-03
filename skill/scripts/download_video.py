@@ -78,7 +78,7 @@ def sanitize(name, strip_hashtags=False):
     """清理文件名: 去掉网盘/Windows 处理不了的特殊标点。"""
     if strip_hashtags and "#" in name:
         name = name.split("#", 1)[0].strip()
-    name = name.replace("#", " ")
+    name = name.replace("#", " ").replace("\uFF5C", " ")
     name = re.sub(r"[\u203c\u2047-\u2049\u2753-\u2755\u2757][\ufe0e\ufe0f]?", " ", name)
     for ch in '？?“”"‘’\'`《》「」『』！!。：:；;，,()（）[]【】{}':
         name = name.replace(ch, " ")
